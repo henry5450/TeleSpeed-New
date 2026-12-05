@@ -176,6 +176,58 @@ public final class XposedHelpers {
         }
     }
 
+    /**
+     * 按字段的实际数字类型写入。
+     *
+     * <p>Telegram 的混淆版会在不同版本间改变字段宽度（例如 maxDownloadRequests 从 int
+     * 变成 byte），写死 setIntField 会抛 IllegalArgumentException。这里读一次字段类型再分流。
+     */
+    public static void setNumericField(Object obj, String fieldName, long value) {
+        Field field = findField(obj.getClass(), fieldName);
+        Class<?> type = field.getType();
+        try {
+            if (type == int.class) {
+                field.setInt(obj, (int) value);
+            } else if (type == byte.class) {
+                field.setByte(obj, (byte) value);
+            } else if (type == short.class) {
+                field.setShort(obj, (short) value);
+            } else if (type == long.class) {
+                field.setLong(obj, value);
+            } else if (type == float.class) {
+                field.setFloat(obj, value);
+            } else if (type == double.class) {
+                field.setDouble(obj, value);
+            } else {
+                field.set(obj, (int) value);
+            }
+        } catch (IllegalAccessException e) {
+            throw new IllegalAccessError(e.getMessage());
+        }
+    }
+
+    /** 按字段实际数字类型读取，返回 int 视图。 */
+    public static int getNumericField(Object obj, String fieldName) {
+        Field field = findField(obj.getClass(), fieldName);
+        Class<?> type = field.getType();
+        try {
+            if (type == int.class) {
+                return field.getInt(obj);
+            } else if (type == byte.class) {
+                return field.getByte(obj);
+            } else if (type == short.class) {
+                return field.getShort(obj);
+            } else if (type == long.class) {
+                return (int) field.getLong(obj);
+            } else {
+                Object v = field.get(obj);
+                return v instanceof Number ? ((Number) v).intValue() : 0;
+            }
+        } catch (IllegalAccessException e) {
+            throw new IllegalAccessError(e.getMessage());
+        }
+    }
+
     public static long getLongField(Object obj, String fieldName) {
         try {
             return findField(obj.getClass(), fieldName).getLong(obj);

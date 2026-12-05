@@ -48,12 +48,29 @@ public class SpeedHook extends XposedModule {
     private static final String CLASS_REQUEST_INFO =
             "org.telegram.messenger.FileLoadOperation$RequestInfo";
 
-    // ---- 混淆版本（13.2.0+）。类名每次发版都可能变，这里维护候选列表 ----
-    // 注意：R8 会复用旧名字。13.3.1 里 "h7" 仍然存在，但已变成另一个 7 字段的小类，
-    // 所以不能只看类是否存在，必须做结构校验。
-    private static final String[] OBF_OPERATION_CANDIDATES = {
-            "org.telegram.messenger.d7",   // 13.3.1
-            "org.telegram.messenger.h7",   // 13.2.0
+    // ---- 混淆版本（13.2.0+）----
+    // R8 每次发版都会重新分配类名和方法名，而且会把旧名字复用给别的类，所以只能按版本
+    // 维护映射 + 结构校验。字段名（n/o/p/q/j0/k0/f/g/e/j/r0/b0）在各版本间保持一致，
+    // 但字段宽度会变（13.4.4 的 o/p/g 从 int 变成了 byte），读写一律走 numeric 辅助方法。
+    private static final class ObfProfile {
+        /** 类名，默认包的类不带包前缀，例如 "w64"。 */
+        final String className;
+        /** updateParams 的混淆方法名。 */
+        final String updateParams;
+        /** start 的混淆方法名。 */
+        final String start;
+
+        ObfProfile(String className, String updateParams, String start) {
+            this.className = className;
+            this.updateParams = updateParams;
+            this.start = start;
+        }
+    }
+
+    private static final ObfProfile[] OBF_PROFILES = {
+            new ObfProfile("w64", "r", "o"),                              // 13.4.4
+            new ObfProfile("org.telegram.messenger.d7", "t", "q"),        // 13.3.1
+            new ObfProfile("org.telegram.messenger.h7", "t", "q"),        // 13.2.0
     };
 
     private static final String CLASS_TL_ERROR = "org.telegram.tgnet.TLRPC$TL_error";
@@ -91,11 +108,11 @@ public class SpeedHook extends XposedModule {
             if (classExists(CLASS_FILE_LOAD_OPERATION, classLoader)) {
                 hookLegacy(classLoader);
             } else {
-                Class<?> operation = findObfuscatedOperation(classLoader);
-                if (operation == null) {
+                ObfTarget target = findObfuscatedOperation(classLoader);
+                if (target == null) {
                     throw new ClassNotFoundException("找不到 FileLoadOperation 或其混淆版本");
                 }
-                hookObfuscated(operation, classLoader);
+                hookObfuscated(target, classLoader);
             }
         } catch (Throwable t) {
             XposedBridge.log(t);
@@ -236,18 +253,31 @@ public class SpeedHook extends XposedModule {
     //   r0:Z = isStream                    b0:J = totalBytesCount
     // ==================================================================
 
-    private void hookObfuscated(Class<?> operation, ClassLoader classLoader) {
-        final String className = operation.getName();
-        XposedBridge.log("TeleSpeed: 使用混淆下载类 " + className);
+    private void hookObfuscated(ObfTarget target, ClassLoader classLoader) {
+        final String className = target.clazz.getName();
+        final ObfProfile profile = target.profile;
+        XposedBridge.log("TeleSpeed: 使用混淆下载类 " + className
+                + " (updateParams=" + profile.updateParams + ", start=" + profile.start + ")");
 
-        hookObfUpdateParams(className, classLoader);
-        hookObfStart(className, classLoader);
-        hookObfProcessRequestResult(operation, classLoader);
+        hookObfUpdateParams(className, profile.updateParams, classLoader);
+        hookObfStart(className, profile.start, classLoader);
+        hookObfProcessRequestResult(target.clazz, classLoader);
     }
 
-    /** t() = updateParams()：计算档位字段。 */
-    private void hookObfUpdateParams(String className, ClassLoader classLoader) {
-        XposedHelpers.findAndHookMethod(className, classLoader, "t",
+    /** 已确认的混淆目标。 */
+    private static final class ObfTarget {
+        final ObfProfile profile;
+        final Class<?> clazz;
+
+        ObfTarget(ObfProfile profile, Class<?> clazz) {
+            this.profile = profile;
+            this.clazz = clazz;
+        }
+    }
+
+    /** updateParams：计算档位字段（方法名随版本变化，由 ObfProfile 提供）。 */
+    private void hookObfUpdateParams(String className, String methodName, ClassLoader classLoader) {
+        XposedHelpers.findAndHookMethod(className, classLoader, methodName,
                 new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam param) throws Throwable {
@@ -255,10 +285,11 @@ public class SpeedHook extends XposedModule {
                         int chunkSize = chunkSizeOf(speed);
                         int maxRequests = maxRequestsOf(speed);
 
-                        XposedHelpers.setIntField(param.thisObject, "n", chunkSize);
-                        XposedHelpers.setIntField(param.thisObject, "o", maxRequests);
-                        XposedHelpers.setIntField(param.thisObject, "p", maxRequests);
-                        XposedHelpers.setIntField(param.thisObject, "q",
+                        // 字段宽度在不同版本间会变（13.4.4 的 o/p 变成了 byte），用 numeric 写入
+                        XposedHelpers.setNumericField(param.thisObject, "n", chunkSize);
+                        XposedHelpers.setNumericField(param.thisObject, "o", maxRequests);
+                        XposedHelpers.setNumericField(param.thisObject, "p", maxRequests);
+                        XposedHelpers.setNumericField(param.thisObject, "q",
                                 (int) (DEFAULT_MAX_FILE_SIZE / chunkSize));
 
                         notifyBoost(param.thisObject,
@@ -268,15 +299,15 @@ public class SpeedHook extends XposedModule {
     }
 
     /**
-     * q() = start()：折算 current* 字段。
+     * start()：折算 current* 字段。
      *
-     * <p>13.2.0 的 q() 只在 currentDownloadChunkSize(j0) == 0 时按分支赋值，
-     * 且 isStream 分支硬编码 128KB/4、普通分支里还会调用 s() 用"字节预算"反推并发。
-     * 这里在 before 阶段预置 j0/k0，使那个 if 块整体跳过（对齐计算也用我们的分块，
-     * 不会产生错位），再在 after 兜底关闭预算开关。
+     * <p>混淆版只在 currentDownloadChunkSize(j0) == 0 时按分支赋值，且 isStream 分支硬编码
+     * 128KB/4、普通分支里还会调用字节预算方法反推并发。这里在 before 阶段预置 j0/k0，
+     * 使那个 if 块整体跳过（对齐计算也用我们的分块，不会产生错位），再在 after 兜底
+     * 关闭预算开关。
      */
-    private void hookObfStart(String className, ClassLoader classLoader) {
-        XposedHelpers.findAndHookMethod(className, classLoader, "q",
+    private void hookObfStart(String className, String methodName, ClassLoader classLoader) {
+        XposedHelpers.findAndHookMethod(className, classLoader, methodName,
                 new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
@@ -286,8 +317,8 @@ public class SpeedHook extends XposedModule {
                             return;
                         }
                         var speed = prefs.getString(KEY_SPEED, BOOST_AVERAGE);
-                        XposedHelpers.setIntField(operation, "j0", chunkSizeOf(speed));
-                        XposedHelpers.setIntField(operation, "k0", maxRequestsOf(speed));
+                        XposedHelpers.setNumericField(operation, "j0", chunkSizeOf(speed));
+                        XposedHelpers.setNumericField(operation, "k0", maxRequestsOf(speed));
                     }
 
                     @Override
@@ -297,17 +328,17 @@ public class SpeedHook extends XposedModule {
 
                         if (XposedHelpers.getBooleanField(operation, "e")) {
                             // 分块保持降级，只复原并发
-                            XposedHelpers.setIntField(operation, "k0", maxRequestsOf(speed));
+                            XposedHelpers.setNumericField(operation, "k0", maxRequestsOf(speed));
                             return;
                         }
 
                         if (XposedHelpers.getBooleanField(operation, "f")) {
                             // 关闭字节预算：请求不再带 RequestFlagDownloadByteBudget(0x40000)
                             XposedHelpers.setBooleanField(operation, "f", false);
-                            // 与会员档位对齐
-                            XposedHelpers.setIntField(operation, "g", DOWNLOAD_CONNECTIONS_COUNT);
-                            // s() 可能已把 k0 改写成"预算/分块"的结果，恢复为档位并发
-                            XposedHelpers.setIntField(operation, "k0", maxRequestsOf(speed));
+                            // 与会员档位对齐（13.4.4 里该字段是 byte）
+                            XposedHelpers.setNumericField(operation, "g", DOWNLOAD_CONNECTIONS_COUNT);
+                            // 字节预算方法可能已把 k0 改写成"预算/分块"的结果，恢复为档位并发
+                            XposedHelpers.setNumericField(operation, "k0", maxRequestsOf(speed));
                         }
                     }
                 });
@@ -348,36 +379,37 @@ public class SpeedHook extends XposedModule {
      * <p>不能仅凭"类存在"判断：R8 会复用旧名字，13.3.1 里 {@code h7} 仍然存在，
      * 但已变成另一个只有 7 个字段的小类。
      */
-    private static Class<?> findObfuscatedOperation(ClassLoader classLoader) {
-        for (String name : OBF_OPERATION_CANDIDATES) {
+    private static ObfTarget findObfuscatedOperation(ClassLoader classLoader) {
+        for (ObfProfile profile : OBF_PROFILES) {
             try {
-                Class<?> clazz = XposedHelpers.findClass(name, classLoader);
-                boolean ok = isFileLoadOperation(clazz);
-                XposedBridge.log("TeleSpeed: 候选 " + name
+                Class<?> clazz = XposedHelpers.findClass(profile.className, classLoader);
+                boolean ok = isFileLoadOperation(clazz, profile);
+                XposedBridge.log("TeleSpeed: 候选 " + profile.className
                         + " 字段=" + clazz.getDeclaredFields().length
                         + " 方法=" + clazz.getDeclaredMethods().length
                         + " 校验=" + (ok ? "通过" : "不符"));
                 if (ok) {
-                    return clazz;
+                    return new ObfTarget(profile, clazz);
                 }
             } catch (Throwable t) {
-                XposedBridge.log("TeleSpeed: 候选 " + name + " 不存在");
+                XposedBridge.log("TeleSpeed: 候选 " + profile.className + " 不存在");
             }
         }
         return null;
     }
 
     /**
-     * 结构校验：真实的下载类应同时具备
+     * 结构校验：按该 profile 记录的方法名确认存在。
      * <ul>
-     *   <li>无参 void 的 t()（updateParams）与 q()（start）；</li>
-     *   <li>{@code m(RequestInfo, TL_error)boolean}（processRequestResult）。</li>
+     *   <li>无参 void 的 updateParams 与 start；</li>
+     *   <li>{@code (RequestInfo, TL_error)boolean}（processRequestResult）。</li>
      * </ul>
+     * 方法名在不同版本间会变，所以必须配合 profile 使用；仅靠签名无法区分多个无参方法。
      */
-    private static boolean isFileLoadOperation(Class<?> clazz) {
+    private static boolean isFileLoadOperation(Class<?> clazz, ObfProfile profile) {
         return findProcessRequestResult(clazz) != null
-                && hasNoArgVoid(clazz, "t")
-                && hasNoArgVoid(clazz, "q");
+                && hasNoArgVoid(clazz, profile.updateParams)
+                && hasNoArgVoid(clazz, profile.start);
     }
 
     private static boolean hasNoArgVoid(Class<?> clazz, String name) {
