@@ -68,6 +68,7 @@ public class SpeedHook extends XposedModule {
     }
 
     private static final ObfProfile[] OBF_PROFILES = {
+            new ObfProfile("l74", "r", "o"),                              // 13.4.6
             new ObfProfile("w64", "r", "o"),                              // 13.4.4
             new ObfProfile("org.telegram.messenger.d7", "t", "q"),        // 13.3.1
             new ObfProfile("org.telegram.messenger.h7", "t", "q"),        // 13.2.0
