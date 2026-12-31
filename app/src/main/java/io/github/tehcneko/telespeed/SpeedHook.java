@@ -59,19 +59,50 @@ public class SpeedHook extends XposedModule {
         final String updateParams;
         /** start 的混淆方法名。 */
         final String start;
+        /** 字段名（不同版本会被 R8 重新分配） */
+        final String chunkBig;    // downloadChunkSizeBig
+        final String maxReq;      // maxDownloadRequests
+        final String maxReqBig;   // maxDownloadRequestsBig
+        final String curChunk;    // currentDownloadChunkSize
+        final String curMaxReq;   // currentMaxDownloadRequests
+        final String byteBudget;  // useDownloadByteBudget
+        final String connCount;   // downloadConnectionsCount
+        final String forceSmall;  // forceSmallChunk
+        final String totalBytes;  // totalBytesCount
+        final String cdnParts;    // maxCdnParts，null 表示该版本已删除
 
-        ObfProfile(String className, String updateParams, String start) {
+        ObfProfile(String className, String updateParams, String start,
+                   String chunkBig, String maxReq, String maxReqBig,
+                   String curChunk, String curMaxReq, String byteBudget,
+                   String connCount, String forceSmall, String totalBytes,
+                   String cdnParts) {
             this.className = className;
             this.updateParams = updateParams;
             this.start = start;
+            this.chunkBig = chunkBig;
+            this.maxReq = maxReq;
+            this.maxReqBig = maxReqBig;
+            this.curChunk = curChunk;
+            this.curMaxReq = curMaxReq;
+            this.byteBudget = byteBudget;
+            this.connCount = connCount;
+            this.forceSmall = forceSmall;
+            this.totalBytes = totalBytes;
+            this.cdnParts = cdnParts;
         }
     }
 
     private static final ObfProfile[] OBF_PROFILES = {
-            new ObfProfile("l74", "r", "o"),                              // 13.4.6
-            new ObfProfile("w64", "r", "o"),                              // 13.4.4
-            new ObfProfile("org.telegram.messenger.d7", "t", "q"),        // 13.3.1
-            new ObfProfile("org.telegram.messenger.h7", "t", "q"),        // 13.2.0
+            new ObfProfile("b94", "u", "r",
+                    "o", "p", "q", "i0", "j0", "f", "g", "e", "a0", null),   // 13.5.0
+            new ObfProfile("l74", "r", "o",
+                    "n", "o", "p", "j0", "k0", "f", "g", "e", "b0", "q"),     // 13.4.6
+            new ObfProfile("w64", "r", "o",
+                    "n", "o", "p", "j0", "k0", "f", "g", "e", "b0", "q"),     // 13.4.4
+            new ObfProfile("org.telegram.messenger.d7", "t", "q",
+                    "n", "o", "p", "j0", "k0", "f", "g", "e", "b0", "q"),     // 13.3.1
+            new ObfProfile("org.telegram.messenger.h7", "t", "q",
+                    "n", "o", "p", "j0", "k0", "f", "g", "e", "b0", "q"),     // 13.2.0
     };
 
     private static final String CLASS_TL_ERROR = "org.telegram.tgnet.TLRPC$TL_error";
@@ -260,9 +291,9 @@ public class SpeedHook extends XposedModule {
         XposedBridge.log("TeleSpeed: 使用混淆下载类 " + className
                 + " (updateParams=" + profile.updateParams + ", start=" + profile.start + ")");
 
-        hookObfUpdateParams(className, profile.updateParams, classLoader);
-        hookObfStart(className, profile.start, classLoader);
-        hookObfProcessRequestResult(target.clazz, classLoader);
+        hookObfUpdateParams(className, profile.updateParams, profile, classLoader);
+        hookObfStart(className, profile.start, profile, classLoader);
+        hookObfProcessRequestResult(target.clazz, profile, classLoader);
     }
 
     /** 已确认的混淆目标。 */
@@ -277,7 +308,8 @@ public class SpeedHook extends XposedModule {
     }
 
     /** updateParams：计算档位字段（方法名随版本变化，由 ObfProfile 提供）。 */
-    private void hookObfUpdateParams(String className, String methodName, ClassLoader classLoader) {
+    private void hookObfUpdateParams(String className, String methodName,
+                                     final ObfProfile profile, ClassLoader classLoader) {
         XposedHelpers.findAndHookMethod(className, classLoader, methodName,
                 new XC_MethodHook() {
                     @Override
@@ -286,15 +318,19 @@ public class SpeedHook extends XposedModule {
                         int chunkSize = chunkSizeOf(speed);
                         int maxRequests = maxRequestsOf(speed);
 
-                        // 字段宽度在不同版本间会变（13.4.4 的 o/p 变成了 byte），用 numeric 写入
-                        XposedHelpers.setNumericField(param.thisObject, "n", chunkSize);
-                        XposedHelpers.setNumericField(param.thisObject, "o", maxRequests);
-                        XposedHelpers.setNumericField(param.thisObject, "p", maxRequests);
-                        XposedHelpers.setNumericField(param.thisObject, "q",
-                                (int) (DEFAULT_MAX_FILE_SIZE / chunkSize));
+                        // 字段名/宽度都随版本变化（13.4.4 的 o/p 变成了 byte，13.5.0 又整体平移），
+                        // 一律走 profile + numeric 辅助方法
+                        XposedHelpers.setNumericField(param.thisObject, profile.chunkBig, chunkSize);
+                        XposedHelpers.setNumericField(param.thisObject, profile.maxReq, maxRequests);
+                        XposedHelpers.setNumericField(param.thisObject, profile.maxReqBig, maxRequests);
+                        if (profile.cdnParts != null) {
+                            XposedHelpers.setNumericField(param.thisObject, profile.cdnParts,
+                                    (int) (DEFAULT_MAX_FILE_SIZE / chunkSize));
+                        }
 
                         notifyBoost(param.thisObject,
-                                XposedHelpers.getLongField(param.thisObject, "b0"), speed, classLoader);
+                                XposedHelpers.getLongField(param.thisObject, profile.totalBytes),
+                                speed, classLoader);
                     }
                 });
     }
@@ -302,24 +338,25 @@ public class SpeedHook extends XposedModule {
     /**
      * start()：折算 current* 字段。
      *
-     * <p>混淆版只在 currentDownloadChunkSize(j0) == 0 时按分支赋值，且 isStream 分支硬编码
-     * 128KB/4、普通分支里还会调用字节预算方法反推并发。这里在 before 阶段预置 j0/k0，
-     * 使那个 if 块整体跳过（对齐计算也用我们的分块，不会产生错位），再在 after 兜底
-     * 关闭预算开关。
+     * <p>混淆版只在 currentDownloadChunkSize == 0 时按分支赋值，且 isStream 分支硬编码
+     * 128KB/4、普通分支里还会调用字节预算方法反推并发。这里在 before 阶段预置 current*
+     * 字段，使那个 if 块整体跳过（对齐计算也用我们的分块，不会产生错位），再在 after
+     * 兜底关闭预算开关。
      */
-    private void hookObfStart(String className, String methodName, ClassLoader classLoader) {
+    private void hookObfStart(String className, String methodName,
+                              final ObfProfile profile, ClassLoader classLoader) {
         XposedHelpers.findAndHookMethod(className, classLoader, methodName,
                 new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                         Object operation = param.thisObject;
-                        if (XposedHelpers.getBooleanField(operation, "e")) {
+                        if (XposedHelpers.getBooleanField(operation, profile.forceSmall)) {
                             // forceSmallChunk：让 Telegram 自己走 32KB/4 的纠错分支
                             return;
                         }
                         var speed = prefs.getString(KEY_SPEED, BOOST_AVERAGE);
-                        XposedHelpers.setNumericField(operation, "j0", chunkSizeOf(speed));
-                        XposedHelpers.setNumericField(operation, "k0", maxRequestsOf(speed));
+                        XposedHelpers.setNumericField(operation, profile.curChunk, chunkSizeOf(speed));
+                        XposedHelpers.setNumericField(operation, profile.curMaxReq, maxRequestsOf(speed));
                     }
 
                     @Override
@@ -327,31 +364,34 @@ public class SpeedHook extends XposedModule {
                         Object operation = param.thisObject;
                         var speed = prefs.getString(KEY_SPEED, BOOST_AVERAGE);
 
-                        if (XposedHelpers.getBooleanField(operation, "e")) {
+                        if (XposedHelpers.getBooleanField(operation, profile.forceSmall)) {
                             // 分块保持降级，只复原并发
-                            XposedHelpers.setNumericField(operation, "k0", maxRequestsOf(speed));
+                            XposedHelpers.setNumericField(operation, profile.curMaxReq, maxRequestsOf(speed));
                             return;
                         }
 
-                        if (XposedHelpers.getBooleanField(operation, "f")) {
+                        if (XposedHelpers.getBooleanField(operation, profile.byteBudget)) {
                             // 关闭字节预算：请求不再带 RequestFlagDownloadByteBudget(0x40000)
-                            XposedHelpers.setBooleanField(operation, "f", false);
-                            // 与会员档位对齐（13.4.4 里该字段是 byte）
-                            XposedHelpers.setNumericField(operation, "g", DOWNLOAD_CONNECTIONS_COUNT);
-                            // 字节预算方法可能已把 k0 改写成"预算/分块"的结果，恢复为档位并发
-                            XposedHelpers.setNumericField(operation, "k0", maxRequestsOf(speed));
+                            XposedHelpers.setBooleanField(operation, profile.byteBudget, false);
+                            // 与会员档位对齐（该字段可能是 byte）
+                            XposedHelpers.setNumericField(operation, profile.connCount,
+                                    DOWNLOAD_CONNECTIONS_COUNT);
+                            // 字节预算方法可能已把 currentMaxDownloadRequests 改写成"预算/分块"的结果
+                            XposedHelpers.setNumericField(operation, profile.curMaxReq,
+                                    maxRequestsOf(speed));
                         }
                     }
                 });
     }
 
     /**
-     * m() = processRequestResult()。
+     * processRequestResult()。
      *
-     * <p>RequestInfo 的混淆名每个版本都会变（13.2.0 是 g7，13.3.1 是 c7），
-     * 所以这里不写字面量，直接从 m() 的第二个参数类型反射取得。
+     * <p>RequestInfo 的混淆名每个版本都会变（13.2.0 是 g7，13.3.1 是 c7，13.4.x 是 v64/k74，
+     * 13.5.0 是 a94），所以这里不写字面量，直接按签名特征反射查找。
      */
-    private void hookObfProcessRequestResult(Class<?> operationClass, ClassLoader classLoader) {
+    private void hookObfProcessRequestResult(Class<?> operationClass, final ObfProfile profile,
+                                             ClassLoader classLoader) {
         Method target = findProcessRequestResult(operationClass);
         if (target == null) {
             XposedBridge.log("TeleSpeed: 未找到 processRequestResult 等价方法，跳过纠错恢复");
@@ -361,10 +401,10 @@ public class SpeedHook extends XposedModule {
             @Override
             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
                 Object operation = param.thisObject;
-                if (!XposedHelpers.getBooleanField(operation, "e")) {
+                if (!XposedHelpers.getBooleanField(operation, profile.forceSmall)) {
                     return;
                 }
-                XposedHelpers.setIntField(operation, "k0",
+                XposedHelpers.setNumericField(operation, profile.curMaxReq,
                         maxRequestsOf(prefs.getString(KEY_SPEED, BOOST_AVERAGE)));
             }
         });
